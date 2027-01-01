@@ -15,10 +15,11 @@
 
 import contextlib
 import gc
+import json
 import math
 import multiprocessing
 import os
-import queue
+import tempfile
 import time
 from typing import Any
 
@@ -372,6 +373,23 @@ def _check_prefill_token(
     )
 
 
+def _assert_token_in_topk(
+    token_id: int,
+    token_lp: float,
+    other_topk: dict[int, float],
+    tol: float,
+    context: str,
+) -> None:
+    assert token_id in other_topk, (
+        f"{context}: token {token_id} (logprob={token_lp:.4f}) missing from top-{_SAMPLING_PARAMS.logprobs}"
+    )
+    diff = abs(token_lp - other_topk[token_id])
+    assert diff <= tol, (
+        f"{context}: token {token_id} logprob diff {diff:.4f} > {tol} "
+        f"(chosen={token_lp:.4f}, peer={other_topk[token_id]:.4f})"
+    )
+
+
 def _check_decode_token(
     baseline: dict[str, Any],
     comp_ids: list[int],
@@ -388,54 +406,26 @@ def _check_decode_token(
     the exact same prefix history, so require BOTH winners to appear in each
     other's top-K distributions within ``decode_atol``.
     """
-    base_token_id = baseline["token_ids"][token_idx]
-    comp_token_id = comp_ids[token_idx]
+    base_id = baseline["token_ids"][token_idx]
+    comp_id = comp_ids[token_idx]
     base_topk = baseline["logprobs"][token_idx]
     comp_topk = comp_logprobs[token_idx]
-    base_logprob = base_topk[base_token_id]
-    if base_token_id == comp_token_id:
-        diff = abs(base_logprob - comp_topk[comp_token_id])
+    base_lp = base_topk[base_id]
+    if base_id == comp_id:
+        diff = abs(base_lp - comp_topk[comp_id])
         assert diff <= decode_atol, (
             f"Decode logprob mismatch at prompt {prompt_idx}, token {token_idx}: "
-            f"baseline={base_logprob:.4f}, compiled={comp_topk[comp_token_id]:.4f}, "
-            f"diff={diff:.4f} > decode_atol={decode_atol}"
+            f"baseline={base_lp:.4f}, compiled={comp_topk[comp_id]:.4f}, diff={diff:.4f} > {decode_atol}"
         )
         return diverged
 
-    comp_logprob = comp_topk[comp_token_id]
-    assert base_token_id in comp_topk, (
-        f"Decode token mismatch at prompt {prompt_idx}, token {token_idx}: "
-        f"baseline chose token {base_token_id} (logprob={base_logprob:.4f}) but "
-        f"compiled chose token {comp_token_id} (logprob={comp_logprob:.4f}) and "
-        f"baseline's token does not appear in compiled's top-{_SAMPLING_PARAMS.logprobs} distribution"
-    )
-    comp_logprob_of_base_token = comp_topk[base_token_id]
-    diff = abs(base_logprob - comp_logprob_of_base_token)
-    assert diff <= decode_atol, (
-        f"Decode distribution mismatch at prompt {prompt_idx}, token {token_idx}: "
-        f"baseline chose token {base_token_id} with logprob={base_logprob:.4f}; "
-        f"compiled assigned logprob={comp_logprob_of_base_token:.4f} to that token, "
-        f"diff={diff:.4f} > decode_atol={decode_atol} "
-        f"(compiled chose token {comp_token_id} with logprob={comp_logprob:.4f})"
-    )
-
+    comp_lp = comp_topk[comp_id]
+    loc = f"prompt {prompt_idx}, token {token_idx} (baseline={base_id}, compiled={comp_id})"
+    _assert_token_in_topk(base_id, base_lp, comp_topk, decode_atol, f"Decode mismatch at {loc} [base in compiled]")
     if not diverged:
-        assert comp_token_id in base_topk, (
-            f"First decode token mismatch at prompt {prompt_idx}, token {token_idx}: "
-            f"compiled chose token {comp_token_id} (logprob={comp_logprob:.4f}) but "
-            f"baseline chose token {base_token_id} (logprob={base_logprob:.4f}) and "
-            f"compiled's token does not appear in baseline's top-{_SAMPLING_PARAMS.logprobs} distribution"
+        _assert_token_in_topk(
+            comp_id, comp_lp, base_topk, decode_atol, f"First decode mismatch at {loc} [compiled in base]"
         )
-        base_logprob_of_comp_token = base_topk[comp_token_id]
-        comp_diff = abs(comp_logprob - base_logprob_of_comp_token)
-        assert comp_diff <= decode_atol, (
-            f"First decode distribution mismatch at prompt {prompt_idx}, token {token_idx}: "
-            f"compiled chose token {comp_token_id} with logprob={comp_logprob:.4f}; "
-            f"baseline assigned logprob={base_logprob_of_comp_token:.4f} to that token, "
-            f"diff={comp_diff:.4f} > decode_atol={decode_atol} "
-            f"(baseline chose token {base_token_id} with logprob={base_logprob:.4f})"
-        )
-
     return True
 
 
@@ -472,13 +462,16 @@ def check_accuracy(
             )
 
 
-def _check_empty_exec_invariants(case_name: str, worker_idx: int, stats: dict[str, Any]) -> None:
-    for window_name in ("short", "long"):
-        window = stats[window_name]
-        assert window["empty_exec_dispatches"] == 0 and window["empty_exec_replays"] == 0, (
-            f"{case_name} worker {worker_idx} ({window_name}): unexpected dispatch/replay on empty finalize call: "
-            f"{window}"
-        )
+_EAGER_ZERO_KEYS = (
+    "capture_triggers",
+    "num_full_graphs",
+    "num_pw_graphs",
+    "num_breakable_graphs",
+    "full_dispatches",
+    "pw_dispatches",
+    "breakable_replays",
+    "npu_replays",
+)
 
 
 def _assert_step_dispatch(
@@ -495,52 +488,25 @@ def _assert_step_dispatch(
     any_oversized: bool,
 ) -> None:
     """Assert one worker's graph dispatch and replay counts for a coordinated lockstep."""
+    loc = f"{case_name} {window_name} step {step_idx} worker {worker_idx}"
+    got = (step["full_delta"], step["pw_delta"], step["breakable_delta"], step["npu_replay_delta"])
+
     if any_oversized:
+        assert got == (0, 0, 0, 0), f"{loc}: expected eager for oversized batch, got {step}"
+    elif not any_prefill or expected_mode == "FULL":
+        assert got == (1, 0, 0, 1), f"{loc}: expected FULL replay (any_prefill={any_prefill}), got {step}"
+    elif expected_breakable:
         assert (
             step["full_delta"] == 0
-            and step["pw_delta"] == 0
-            and step["breakable_delta"] == 0
-            and step["npu_replay_delta"] == 0
-        ), (
-            f"{case_name} {window_name} step {step_idx} worker {worker_idx}: "
-            f"expected eager execution for oversized coordinated batch, got {step}"
-        )
-        return
-
-    if not any_prefill or expected_mode == "FULL":
-        assert (
-            step["full_delta"] == 1
-            and step["pw_delta"] == 0
-            and step["breakable_delta"] == 0
-            and step["npu_replay_delta"] == 1
-        ), (
-            f"{case_name} {window_name} step {step_idx} worker {worker_idx}: "
-            f"expected FULL replay (any_prefill={any_prefill}), got {step}"
-        )
-        return
-
-    if expected_breakable:
-        assert (
-            step["pw_delta"] == 1
-            and step["full_delta"] == 0
+            and step["pw_delta"] == 1
             and step["breakable_delta"] == 1
             and step["breakable_segments_delta"] >= 1
-        ), (
-            f"{case_name} {window_name} step {step_idx} worker {worker_idx}: "
-            f"expected BreakableACLGraphWrapper._replay on coordinated prefill, got {step}"
+        ), f"{loc}: expected BreakableACLGraphWrapper._replay on coordinated prefill, got {step}"
+    else:
+        num_pw_wrappers = stats["num_pw_wrappers"]
+        assert got == (0, 1, 0, num_pw_wrappers), (
+            f"{loc}: expected compiled PIECEWISE replay ({num_pw_wrappers} segments), got {step}"
         )
-        return
-
-    num_pw_wrappers = stats["num_pw_wrappers"]
-    assert (
-        step["pw_delta"] == 1
-        and step["full_delta"] == 0
-        and step["breakable_delta"] == 0
-        and step["npu_replay_delta"] == num_pw_wrappers
-    ), (
-        f"{case_name} {window_name} step {step_idx} worker {worker_idx}: "
-        f"expected compiled PIECEWISE replay ({num_pw_wrappers} segments) on coordinated prefill, got {step}"
-    )
 
 
 def _check_window_locksteps(
@@ -627,20 +593,20 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
         f"{case['name']}: expected stats from {expected_workers} workers, got {len(worker_stats)}"
     )
 
+    for worker_idx, stats in enumerate(worker_stats):
+        for window_name in ("short", "long"):
+            window = stats[window_name]
+            assert window["empty_exec_dispatches"] == 0 and window["empty_exec_replays"] == 0, (
+                f"{case['name']} worker {worker_idx} ({window_name}): graph work on empty finalize call: {window}"
+            )
+
     if case.get("enforce_eager", False):
         for worker_idx, stats in enumerate(worker_stats):
             dp_rank = worker_idx // tp_size
             expected_local_short = len(_slice_prompts(case["prompts"]["short"], dp_rank, dp_size)[1])
-            _check_empty_exec_invariants(case["name"], worker_idx, stats)
             assert stats["cudagraph_mode"] == "NONE", f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["capture_triggers"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["num_full_graphs"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["num_pw_graphs"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["num_breakable_graphs"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["full_dispatches"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["pw_dispatches"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["breakable_replays"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
-            assert stats["npu_replays"] == 0, f"{case['name']} worker {worker_idx}: {stats}"
+            for key in _EAGER_ZERO_KEYS:
+                assert stats[key] == 0, f"{case['name']} worker {worker_idx}: expected {key}=0, got {stats}"
             active_short = [s for s in stats["short"]["steps"] if not s["dummy"]]
             assert len(active_short) >= _SAMPLING_PARAMS.max_tokens, (
                 f"{case['name']} worker {worker_idx}: eager short run executed too few active steps ({active_short})"
@@ -656,7 +622,6 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
     max_mem_expected = max_capture_mem_gib * (1024**3)
 
     for worker_idx, stats in enumerate(worker_stats):
-        _check_empty_exec_invariants(case["name"], worker_idx, stats)
         assert stats["cudagraph_mode"] == expected_mode, (
             f"{case['name']} worker {worker_idx}: expected mode {expected_mode}, got {stats['cudagraph_mode']}"
         )
@@ -664,16 +629,12 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
             f"{case['name']} worker {worker_idx}: expected use_breakable_cg={expected_breakable}, "
             f"got {stats['use_breakable_cg']}"
         )
-        assert stats["capture_triggers"] >= 1, (
-            f"{case['name']} worker {worker_idx}: capture_model was not triggered ({stats})"
+        assert stats["capture_triggers"] >= 1 and stats["num_full_graphs"] > 0, (
+            f"{case['name']} worker {worker_idx}: missing graph capture ({stats})"
         )
-        assert stats["num_full_graphs"] > 0, f"{case['name']} worker {worker_idx}: no FULL graphs captured ({stats})"
         if expected_breakable:
-            assert stats["num_breakable_graphs"] > 0, (
-                f"{case['name']} worker {worker_idx}: no breakable graphs captured ({stats})"
-            )
-            assert stats["num_pw_graphs"] == 0, (
-                f"{case['name']} worker {worker_idx}: unexpected compiled piecewise graphs in breakable mode ({stats})"
+            assert stats["num_breakable_graphs"] > 0 and stats["num_pw_graphs"] == 0, (
+                f"{case['name']} worker {worker_idx}: unexpected breakable graph counts ({stats})"
             )
         elif expected_mode == "FULL_AND_PIECEWISE":
             assert stats["num_pw_wrappers"] > 0 and stats["num_pw_graphs"] > 0, (
@@ -683,15 +644,19 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
                 f"{case['name']} worker {worker_idx}: unexpected breakable graphs/replays ({stats})"
             )
         else:
-            assert stats["num_pw_graphs"] == 0 and stats["num_breakable_graphs"] == 0, (
-                f"{case['name']} worker {worker_idx}: unexpected PIECEWISE/breakable graphs in FULL mode ({stats})"
-            )
-            assert stats["pw_dispatches"] == 0 and stats["breakable_replays"] == 0, (
-                f"{case['name']} worker {worker_idx}: unexpected PW/breakable replay in FULL mode ({stats})"
-            )
+            assert (
+                stats["num_pw_graphs"] == 0
+                and stats["num_breakable_graphs"] == 0
+                and stats["pw_dispatches"] == 0
+                and stats["breakable_replays"] == 0
+            ), f"{case['name']} worker {worker_idx}: unexpected PW/breakable state in FULL mode ({stats})"
 
     short_prefills, short_decode_fulls, _ = _check_window_locksteps(case, worker_stats, "short")
     _, long_decode_fulls, long_oversized_forwards = _check_window_locksteps(case, worker_stats, "long")
+    assert long_oversized_forwards > 0, (
+        f"{case['name']}: expected >= 1 oversized forward exceeding "
+        f"max_cudagraph_capture_size={case['compilation_config']['max_cudagraph_capture_size']} in long window"
+    )
 
     for worker_idx, stats in enumerate(worker_stats):
         dp_rank = worker_idx // tp_size
@@ -726,6 +691,20 @@ def _slice_prompts(prompts: list[str], rank: int, world_size: int) -> tuple[int,
     return start_idx, prompts[start_idx:end_idx]
 
 
+def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp_path, path)
+
+
+def _restore_logprob_keys(outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # JSON serializes dict keys as strings; restore int token IDs for accuracy checks.
+    for out in outputs:
+        out["logprobs"] = [{int(k): v for k, v in step.items()} for step in out["logprobs"]]
+    return outputs
+
+
 def _run_worker_process(
     rank: int,
     local_rank: int,
@@ -733,9 +712,9 @@ def _run_worker_process(
     cur_case: dict[str, Any],
     master_ip: str,
     master_port: int,
-    result_queue: Any,
+    result_path: str,
 ) -> None:
-    """Spawned DP-rank entry point that runs inference and collects worker stats."""
+    """Spawned DP-rank entry point that runs inference and writes outputs/stats to JSON."""
     os.environ.update(
         {
             "VLLM_DP_RANK": str(rank),
@@ -784,7 +763,8 @@ def _run_worker_process(
         worker_stats = llm.collective_rpc("aclgraph_stats", args=("collect",))
         stats_installed = False
 
-        result_queue.put(
+        _write_json_atomic(
+            result_path,
             {
                 "rank": rank,
                 "worker_stats": worker_stats,
@@ -796,7 +776,7 @@ def _run_worker_process(
                     "prompt_idx": long_start_idx,
                     "outputs": _extract_outputs(compiled_outputs_long, local_long_prompts),
                 },
-            }
+            },
         )
     finally:
         if llm is not None and stats_installed:
@@ -819,75 +799,78 @@ def _exit() -> None:
     gc.collect()
 
 
+def _terminate_and_reap(workers: list[Any], grace_seconds: float = 1.0) -> None:
+    """Terminate surviving worker processes, force-kill stragglers, and reap all children."""
+    for p in workers:
+        if p.is_alive():
+            p.terminate()
+    term_deadline = time.monotonic() + grace_seconds
+    for p in workers:
+        p.join(timeout=max(0.0, term_deadline - time.monotonic()))
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=5.0)
+
+
+def _run_spawned_workers(
+    target: Any,
+    args_per_rank: list[tuple[Any, ...]],
+    timeout: float = 600.0,
+    label: str = "case",
+) -> list[dict[str, Any]]:
+    """Run spawned workers that each write a JSON result file, with fail-fast and cleanup."""
+    ctx = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix=f"{label}_") as tmp_dir:
+        result_paths = [os.path.join(tmp_dir, f"rank_{i}.json") for i in range(len(args_per_rank))]
+        workers: list[Any] = []
+        try:
+            for rank_args, result_path in zip(args_per_rank, result_paths):
+                p = ctx.Process(target=target, args=(*rank_args, result_path))
+                p.start()
+                workers.append(p)
+
+            deadline = time.monotonic() + timeout
+            while True:
+                failed = [(p.pid, p.exitcode) for p in workers if p.exitcode not in (None, 0)]
+                if failed:
+                    raise RuntimeError(f"{label}: worker(s) failed with exit codes {failed}")
+                if all(p.exitcode == 0 for p in workers):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    alive = [p.pid for p in workers if p.is_alive()]
+                    raise TimeoutError(f"{label}: timed out after {timeout:.1f}s waiting for workers (alive: {alive})")
+                time.sleep(min(0.2, remaining))
+        finally:
+            _terminate_and_reap(workers)
+
+        results: list[dict[str, Any]] = []
+        for rank, result_path in enumerate(result_paths):
+            if not os.path.exists(result_path):
+                raise RuntimeError(f"{label}: worker rank {rank} exited 0 without writing result file")
+            with open(result_path, encoding="utf-8") as f:
+                results.append(json.load(f))
+        return sorted(results, key=lambda item: item["rank"])
+
+
 def _run_case(cur_case: dict[str, Any]) -> dict[str, Any]:
     """Launch spawned DP workers for a case, reassemble outputs, and check graph stats."""
     dp_size = cur_case["data_parallel_size"]
     port = get_open_port()
-    ctx = multiprocessing.get_context("spawn")
-    result_queue = ctx.Queue()
-
-    workers = []
-    for rank in range(dp_size):
-        p = ctx.Process(
-            target=_run_worker_process,
-            args=(rank, rank, dp_size, cur_case, "127.0.0.1", port, result_queue),
-        )
-        p.start()
-        workers.append(p)
-
-    all_dp_results: list[dict[str, Any]] = []
-    # Allow up to 600s for cold CI startup (fresh compilation + graph capture)
-    # while polling worker exit codes so crashes fail promptly.
-    deadline = time.monotonic() + 600.0
-    try:
-        while len(all_dp_results) < dp_size:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                all_dp_results.append(result_queue.get(timeout=min(1.0, remaining)))
-                continue
-            except queue.Empty:
-                pass
-            if any(p.exitcode is not None and p.exitcode != 0 for p in workers):
-                break
-            if all(not p.is_alive() for p in workers):
-                while len(all_dp_results) < dp_size:
-                    try:
-                        all_dp_results.append(result_queue.get_nowait())
-                    except queue.Empty:
-                        break
-                break
-    finally:
-        failed_exitcodes = []
-        join_deadline = time.monotonic() + 60.0
-        for p in workers:
-            p.join(timeout=max(0.0, join_deadline - time.monotonic()))
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=5)
-            if p.exitcode != 0:
-                failed_exitcodes.append((p.pid, p.exitcode))
-        result_queue.close()
-        result_queue.join_thread()
-        if failed_exitcodes:
-            raise RuntimeError(f"{cur_case['name']}: worker(s) failed with exit codes {failed_exitcodes}")
-
-    assert len(all_dp_results) == dp_size, (
-        f"{cur_case['name']}: expected {dp_size} DP results, got {len(all_dp_results)}"
-    )
+    args_per_rank = [(rank, rank, dp_size, cur_case, "127.0.0.1", port) for rank in range(dp_size)]
+    all_dp_results = _run_spawned_workers(_run_worker_process, args_per_rank, label=cur_case["name"])
 
     short_outputs: list[dict[str, Any] | None] = [None] * len(cur_case["prompts"]["short"])
     long_outputs: list[dict[str, Any] | None] = [None] * len(cur_case["prompts"]["long"])
     worker_stats: list[dict[str, Any]] = []
 
-    for res in sorted(all_dp_results, key=lambda item: item["rank"]):
+    for res in all_dp_results:
         worker_stats.extend(res["worker_stats"])
         s0 = res["short"]["prompt_idx"]
-        for offset, out in enumerate(res["short"]["outputs"]):
+        for offset, out in enumerate(_restore_logprob_keys(res["short"]["outputs"])):
             short_outputs[s0 + offset] = out
         l0 = res["long"]["prompt_idx"]
-        for offset, out in enumerate(res["long"]["outputs"]):
+        for offset, out in enumerate(_restore_logprob_keys(res["long"]["outputs"])):
             long_outputs[l0 + offset] = out
 
     assert all(item is not None for item in short_outputs), f"{cur_case['name']}: incomplete short outputs"
