@@ -15,9 +15,10 @@
 
 import contextlib
 import gc
+import json
 import multiprocessing
 import os
-import queue
+import tempfile
 import time
 from typing import Any
 
@@ -429,18 +430,25 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
         )
 
 
+def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp_path, path)
+
+
 def _run_worker_process(
     rank: int,
     local_rank: int,
     world_size: int,
     master_ip: str,
     master_port: int,
-    result_queue: Any,
     model: str,
     max_tokens: int,
     worker_extension_cls: str,
+    result_path: str,
 ):
-    """Spawned DP worker entry point that runs generation and returns inference metrics."""
+    """Spawned DP worker entry point that runs generation and writes metrics to JSON."""
     from vllm import LLM, SamplingParams
 
     os.environ.update(
@@ -487,7 +495,7 @@ def _run_worker_process(
         worker_metrics["rank"] = rank
         worker_metrics["num_local_prompts"] = len(local_prompts)
         worker_metrics["generated_lengths"] = generated_lengths
-        result_queue.put(worker_metrics)
+        _write_json_atomic(result_path, worker_metrics)
     finally:
         if llm is not None and installed:
             with contextlib.suppress(Exception):
@@ -499,54 +507,57 @@ def _run_worker_process(
         gc.collect()
 
 
-def _collect_worker_results(
-    workers: list[Any],
-    result_queue: Any,
+def _terminate_and_reap(workers: list[Any], grace_seconds: float = 1.0) -> None:
+    """Terminate surviving worker processes, force-kill stragglers, and reap all children."""
+    for p in workers:
+        if p.is_alive():
+            p.terminate()
+    term_deadline = time.monotonic() + grace_seconds
+    for p in workers:
+        p.join(timeout=max(0.0, term_deadline - time.monotonic()))
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=5.0)
+
+
+def _run_spawned_workers(
+    target: Any,
+    args_per_rank: list[tuple[Any, ...]],
     timeout: float = 900.0,
 ) -> list[dict[str, Any]]:
-    """Drain worker metrics before joining so large queue payloads cannot deadlock."""
-    deadline = time.monotonic() + timeout
-    results: list[dict[str, Any]] = []
-    drained_all = False
-    try:
-        while len(results) < len(workers):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Timed out after {timeout:.0f}s waiting for worker metrics "
-                    f"({len(results)}/{len(workers)} received)"
-                )
-            try:
-                results.append(result_queue.get(timeout=min(1.0, remaining)))
-                continue
-            except queue.Empty:
-                pass
-            for p in workers:
-                if p.exitcode is not None and p.exitcode != 0:
-                    raise RuntimeError(f"Worker {p.pid} failed with exit code {p.exitcode}")
-            if all(not p.is_alive() for p in workers):
-                while len(results) < len(workers):
-                    try:
-                        results.append(result_queue.get_nowait())
-                    except queue.Empty:
-                        break
-                break
-        drained_all = len(results) == len(workers)
-    finally:
-        join_deadline = time.monotonic() + (60.0 if drained_all else 5.0)
-        for p in workers:
-            p.join(timeout=max(0.0, join_deadline - time.monotonic()))
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=5.0)
-        result_queue.close()
-        result_queue.join_thread()
+    """Run spawned workers that each write a JSON result file, with fail-fast and cleanup."""
+    ctx = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix="aclgraph_metrics_") as tmp_dir:
+        result_paths = [os.path.join(tmp_dir, f"rank_{i}.json") for i in range(len(args_per_rank))]
+        workers: list[Any] = []
+        try:
+            for rank_args, result_path in zip(args_per_rank, result_paths):
+                p = ctx.Process(target=target, args=(*rank_args, result_path))
+                p.start()
+                workers.append(p)
 
-    failed = [(p.pid, p.exitcode) for p in workers if p.exitcode != 0]
-    if failed:
-        raise RuntimeError(f"Worker(s) failed with exit codes {failed}")
-    assert len(results) == len(workers), f"Expected {len(workers)} worker results, got {len(results)}"
-    return sorted(results, key=lambda m: m["rank"])
+            deadline = time.monotonic() + timeout
+            while True:
+                failed = [(p.pid, p.exitcode) for p in workers if p.exitcode not in (None, 0)]
+                if failed:
+                    raise RuntimeError(f"Worker(s) failed with exit codes {failed}")
+                if all(p.exitcode == 0 for p in workers):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    alive = [p.pid for p in workers if p.is_alive()]
+                    raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for workers (alive: {alive})")
+                time.sleep(min(0.2, remaining))
+        finally:
+            _terminate_and_reap(workers)
+
+        results: list[dict[str, Any]] = []
+        for rank, result_path in enumerate(result_paths):
+            if not os.path.exists(result_path):
+                raise RuntimeError(f"Worker rank {rank} exited 0 without writing result file")
+            with open(result_path, encoding="utf-8") as f:
+                results.append(json.load(f))
+        return sorted(results, key=lambda m: m["rank"])
 
 
 @wait_until_npu_memory_free(0.7)
@@ -555,17 +566,8 @@ def _collect_worker_results(
 def test_aclgraph_capture_and_replay_metrics(model: str, max_tokens: int):
     dp_size = 2
     port = get_open_port()
-    ctx = multiprocessing.get_context("spawn")
-    result_queue = ctx.Queue()
-
-    workers = []
-    for rank in range(dp_size):
-        p = ctx.Process(
-            target=_run_worker_process,
-            args=(rank, rank, dp_size, "127.0.0.1", port, result_queue, model, max_tokens, _WORKER_EXTENSION_CLS),
-        )
-        p.start()
-        workers.append(p)
-
-    metrics_by_rank = _collect_worker_results(workers, result_queue)
+    args_per_rank = [
+        (rank, rank, dp_size, "127.0.0.1", port, model, max_tokens, _WORKER_EXTENSION_CLS) for rank in range(dp_size)
+    ]
+    metrics_by_rank = _run_spawned_workers(_run_worker_process, args_per_rank)
     _validate_aclgraph_metrics(metrics_by_rank, max_tokens)
