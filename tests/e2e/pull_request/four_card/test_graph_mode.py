@@ -28,7 +28,7 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.conftest import cleanup_dist_env_and_memory, wait_until_npu_memory_free
+from tests.e2e.conftest import DPVllmRunner, cleanup_dist_env_and_memory, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import PROMPTS_LONG, PROMPTS_SHORT
 
 QWEN3 = "Qwen/Qwen3-0.6B"
@@ -210,7 +210,6 @@ class AclGraphModeWorker:
                 "full_dispatches": 0,
                 "pw_dispatches": 0,
                 "breakable_replays": 0,
-                "breakable_segments": 0,
                 "npu_replays": 0,
                 "short": _new_window_state(),
                 "long": _new_window_state(),
@@ -232,7 +231,6 @@ class AclGraphModeWorker:
                 full_before = state["full_dispatches"]
                 pw_before = state["pw_dispatches"]
                 br_before = state["breakable_replays"]
-                br_seg_before = state["breakable_segments"]
                 npu_before = state["npu_replays"]
 
                 result = orig_execute_model(*args, **kwargs)
@@ -240,7 +238,6 @@ class AclGraphModeWorker:
                 full_delta = state["full_dispatches"] - full_before
                 pw_delta = state["pw_dispatches"] - pw_before
                 br_delta = state["breakable_replays"] - br_before
-                br_seg_delta = state["breakable_segments"] - br_seg_before
                 npu_delta = state["npu_replays"] - npu_before
 
                 # Exclude empty scheduler finalization calls from active steps,
@@ -260,7 +257,6 @@ class AclGraphModeWorker:
                             "full_delta": full_delta,
                             "pw_delta": pw_delta,
                             "breakable_delta": br_delta,
-                            "breakable_segments_delta": br_seg_delta,
                             "npu_replay_delta": npu_delta,
                         }
                     )
@@ -284,11 +280,11 @@ class AclGraphModeWorker:
             if breakable_runner is not None:
 
                 def observed_breakable_replay(entry, *args, **kwargs):
-                    state["breakable_replays"] += 1
                     capture = getattr(entry, "capture", None)
-                    segments = getattr(capture, "segments", None) if capture is not None else None
-                    if segments is not None:
-                        state["breakable_segments"] += len(segments[::2])
+                    assert capture is not None and capture.num_eager_breaks > 0, (
+                        f"Expected multi-segment breakable capture, got {capture}"
+                    )
+                    state["breakable_replays"] += 1
                     return orig_breakable_replay(entry, *args, **kwargs)
 
                 breakable_runner._replay = observed_breakable_replay
@@ -397,15 +393,8 @@ def _check_decode_token(
     token_idx: int,
     prompt_idx: int,
     decode_atol: float,
-    *,
-    diverged: bool,
 ) -> bool:
-    """Compare decode tokens directly when identical, or cross-check top-K logprobs.
-
-    At the first decode disagreement (``diverged=False``), both runs still share
-    the exact same prefix history, so require BOTH winners to appear in each
-    other's top-K distributions within ``decode_atol``.
-    """
+    """Compare one decode token while prefixes match; return True on near-tie divergence."""
     base_id = baseline["token_ids"][token_idx]
     comp_id = comp_ids[token_idx]
     base_topk = baseline["logprobs"][token_idx]
@@ -417,15 +406,16 @@ def _check_decode_token(
             f"Decode logprob mismatch at prompt {prompt_idx}, token {token_idx}: "
             f"baseline={base_lp:.4f}, compiled={comp_topk[comp_id]:.4f}, diff={diff:.4f} > {decode_atol}"
         )
-        return diverged
+        return False
 
     comp_lp = comp_topk[comp_id]
     loc = f"prompt {prompt_idx}, token {token_idx} (baseline={base_id}, compiled={comp_id})"
-    _assert_token_in_topk(base_id, base_lp, comp_topk, decode_atol, f"Decode mismatch at {loc} [base in compiled]")
-    if not diverged:
-        _assert_token_in_topk(
-            comp_id, comp_lp, base_topk, decode_atol, f"First decode mismatch at {loc} [compiled in base]"
-        )
+    _assert_token_in_topk(
+        base_id, base_lp, comp_topk, decode_atol, f"First decode mismatch at {loc} [base in compiled]"
+    )
+    _assert_token_in_topk(
+        comp_id, comp_lp, base_topk, decode_atol, f"First decode mismatch at {loc} [compiled in base]"
+    )
     return True
 
 
@@ -449,17 +439,11 @@ def check_accuracy(
             f"got baseline={len(baseline['token_ids'])}, compiled={len(comp_ids)}"
         )
         _check_prefill_token(baseline, comp_ids, comp_logprobs, prompt_idx, atol)
-        diverged = False
         for token_idx in range(1, _SAMPLING_PARAMS.max_tokens):
-            diverged = _check_decode_token(
-                baseline,
-                comp_ids,
-                comp_logprobs,
-                token_idx,
-                prompt_idx,
-                decode_atol,
-                diverged=diverged,
-            )
+            if _check_decode_token(baseline, comp_ids, comp_logprobs, token_idx, prompt_idx, decode_atol):
+                # Once tokens diverge on a verified near-tie, later steps condition
+                # on different prefixes so token-by-token logprobs are incomparable.
+                break
 
 
 _EAGER_ZERO_KEYS = (
@@ -496,12 +480,9 @@ def _assert_step_dispatch(
     elif not any_prefill or expected_mode == "FULL":
         assert got == (1, 0, 0, 1), f"{loc}: expected FULL replay (any_prefill={any_prefill}), got {step}"
     elif expected_breakable:
-        assert (
-            step["full_delta"] == 0
-            and step["pw_delta"] == 1
-            and step["breakable_delta"] == 1
-            and step["breakable_segments_delta"] >= 1
-        ), f"{loc}: expected BreakableACLGraphWrapper._replay on coordinated prefill, got {step}"
+        assert step["full_delta"] == 0 and step["pw_delta"] == 1 and step["breakable_delta"] == 1, (
+            f"{loc}: expected BreakableACLGraphWrapper._replay on coordinated prefill, got {step}"
+        )
     else:
         num_pw_wrappers = stats["num_pw_wrappers"]
         assert got == (0, 1, 0, num_pw_wrappers), (
@@ -534,7 +515,7 @@ def _check_window_locksteps(
 
     for worker_idx, steps in enumerate(step_lists):
         dp_rank = worker_idx // tp_size
-        expected_local_prompts = len(_slice_prompts(case["prompts"][window_name], dp_rank, dp_size)[1])
+        expected_local_prompts = len(_slice_prompts(case["prompts"][window_name], dp_rank, dp_size))
         active_steps = [s for s in steps if not s["dummy"]]
         active_prefills = [s for s in active_steps if s["has_prefill"]]
         assert len(active_prefills) >= 1, (
@@ -603,7 +584,7 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
     if case.get("enforce_eager", False):
         for worker_idx, stats in enumerate(worker_stats):
             dp_rank = worker_idx // tp_size
-            expected_local_short = len(_slice_prompts(case["prompts"]["short"], dp_rank, dp_size)[1])
+            expected_local_short = len(_slice_prompts(case["prompts"]["short"], dp_rank, dp_size))
             assert stats["cudagraph_mode"] == "NONE", f"{case['name']} worker {worker_idx}: {stats}"
             for key in _EAGER_ZERO_KEYS:
                 assert stats[key] == 0, f"{case['name']} worker {worker_idx}: expected {key}=0, got {stats}"
@@ -678,17 +659,16 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
             f"short_decode_full={short_decode_fulls[worker_idx]}, long_decode_full={long_decode_fulls[worker_idx]}, "
             f"long_oversized_forwards={long_oversized_forwards}, "
             f"totals(full={stats['full_dispatches']}, pw={stats['pw_dispatches']}, "
-            f"breakable={stats['breakable_replays']}/{stats['breakable_segments']}registered_seg, "
-            f"npu_replays={stats['npu_replays']})",
+            f"breakable={stats['breakable_replays']}, npu_replays={stats['npu_replays']})",
             flush=True,
         )
 
 
-def _slice_prompts(prompts: list[str], rank: int, world_size: int) -> tuple[int, list[str]]:
+def _slice_prompts(prompts: list[str], rank: int, world_size: int) -> list[str]:
     chunk_size = len(prompts) // world_size
     start_idx = rank * chunk_size
     end_idx = start_idx + chunk_size if rank < world_size - 1 else len(prompts)
-    return start_idx, prompts[start_idx:end_idx]
+    return prompts[start_idx:end_idx]
 
 
 def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
@@ -733,8 +713,8 @@ def _run_worker_process(
     llm = None
     stats_installed = False
     try:
-        short_start_idx, local_short_prompts = _slice_prompts(cur_case["prompts"]["short"], rank, world_size)
-        long_start_idx, local_long_prompts = _slice_prompts(cur_case["prompts"]["long"], rank, world_size)
+        local_short_prompts = _slice_prompts(cur_case["prompts"]["short"], rank, world_size)
+        local_long_prompts = _slice_prompts(cur_case["prompts"]["long"], rank, world_size)
 
         llm_kwargs: dict[str, Any] = {
             "model": cur_case["model"],
@@ -768,14 +748,8 @@ def _run_worker_process(
             {
                 "rank": rank,
                 "worker_stats": worker_stats,
-                "short": {
-                    "prompt_idx": short_start_idx,
-                    "outputs": _extract_outputs(compiled_outputs_short, local_short_prompts),
-                },
-                "long": {
-                    "prompt_idx": long_start_idx,
-                    "outputs": _extract_outputs(compiled_outputs_long, local_long_prompts),
-                },
+                "short": _extract_outputs(compiled_outputs_short, local_short_prompts),
+                "long": _extract_outputs(compiled_outputs_long, local_long_prompts),
             },
         )
     finally:
@@ -797,19 +771,6 @@ def _exit() -> None:
     clear_ascend_config()
     cleanup_dist_env_and_memory()
     gc.collect()
-
-
-def _terminate_and_reap(workers: list[Any], grace_seconds: float = 1.0) -> None:
-    """Terminate surviving worker processes, force-kill stragglers, and reap all children."""
-    for p in workers:
-        if p.is_alive():
-            p.terminate()
-    term_deadline = time.monotonic() + grace_seconds
-    for p in workers:
-        p.join(timeout=max(0.0, term_deadline - time.monotonic()))
-        if p.is_alive():
-            p.kill()
-            p.join(timeout=5.0)
 
 
 def _run_spawned_workers(
@@ -842,7 +803,11 @@ def _run_spawned_workers(
                     raise TimeoutError(f"{label}: timed out after {timeout:.1f}s waiting for workers (alive: {alive})")
                 time.sleep(min(0.2, remaining))
         finally:
-            _terminate_and_reap(workers)
+            for p in workers:
+                if p.is_alive():
+                    DPVllmRunner._terminate_data_parallel_process(p)
+                else:
+                    p.join(timeout=1.0)
 
         results: list[dict[str, Any]] = []
         for rank, result_path in enumerate(result_paths):
@@ -860,26 +825,22 @@ def _run_case(cur_case: dict[str, Any]) -> dict[str, Any]:
     args_per_rank = [(rank, rank, dp_size, cur_case, "127.0.0.1", port) for rank in range(dp_size)]
     all_dp_results = _run_spawned_workers(_run_worker_process, args_per_rank, label=cur_case["name"])
 
-    short_outputs: list[dict[str, Any] | None] = [None] * len(cur_case["prompts"]["short"])
-    long_outputs: list[dict[str, Any] | None] = [None] * len(cur_case["prompts"]["long"])
+    short_outputs: list[dict[str, Any]] = []
+    long_outputs: list[dict[str, Any]] = []
     worker_stats: list[dict[str, Any]] = []
 
     for res in all_dp_results:
         worker_stats.extend(res["worker_stats"])
-        s0 = res["short"]["prompt_idx"]
-        for offset, out in enumerate(_restore_logprob_keys(res["short"]["outputs"])):
-            short_outputs[s0 + offset] = out
-        l0 = res["long"]["prompt_idx"]
-        for offset, out in enumerate(_restore_logprob_keys(res["long"]["outputs"])):
-            long_outputs[l0 + offset] = out
+        short_outputs.extend(_restore_logprob_keys(res["short"]))
+        long_outputs.extend(_restore_logprob_keys(res["long"]))
 
-    assert all(item is not None for item in short_outputs), f"{cur_case['name']}: incomplete short outputs"
-    assert all(item is not None for item in long_outputs), f"{cur_case['name']}: incomplete long outputs"
+    assert len(short_outputs) == len(cur_case["prompts"]["short"]), f"{cur_case['name']}: incomplete short outputs"
+    assert len(long_outputs) == len(cur_case["prompts"]["long"]), f"{cur_case['name']}: incomplete long outputs"
 
     check_graph_stats(cur_case, worker_stats)
     return {
-        "short": [item for item in short_outputs if item is not None],
-        "long": [item for item in long_outputs if item is not None],
+        "short": short_outputs,
+        "long": long_outputs,
         "worker_stats": worker_stats,
     }
 
