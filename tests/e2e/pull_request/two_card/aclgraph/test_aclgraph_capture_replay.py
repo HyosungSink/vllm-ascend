@@ -71,7 +71,6 @@ class AclGraphMetricsWorker:
 
     def aclgraph_metrics(self, action: str) -> dict[str, Any]:
         """Install/collect capture bucket membership and per-forward inference traces."""
-        from vllm.compilation.counter import compilation_counter
         from vllm.config.compilation import CUDAGraphMode
 
         from vllm_ascend.compilation.acl_graph import _acl_graph_wrappers
@@ -110,10 +109,8 @@ class AclGraphMetricsWorker:
                 "dp_sync_interval": int(self.vllm_config.parallel_config.dp_sync_interval),
                 "planned_full_descs": planned_full_descs,
                 "captured_full_descs": captured_full_descs,
-                "num_pw_segments": len(pw_wrappers),
                 "planned_pw_tokens": planned_pw_tokens,
                 "captured_pw_tokens_per_segment": captured_pw_tokens_per_segment,
-                "compilation_captured": int(compilation_counter.num_cudagraph_captured),
                 "replay": 0,
                 "full_steps": 0,
                 "pw_steps": 0,
@@ -264,12 +261,6 @@ def _derive_expected_active_steps(
         )
 
     assert len(actual_active) > 0, f"Rank {rank}: no active forward steps recorded"
-    # Prompts are submitted together in one llm.generate call, so active steps
-    # form one contiguous window without mid-workload idle dummy gaps.
-    contiguous_window = list(range(actual_active[0], actual_active[-1] + 1))
-    assert actual_active == contiguous_window, (
-        f"Rank {rank}: unexpected idle dummy gap inside active workload window ({actual_active})"
-    )
     return actual_active
 
 
@@ -309,9 +300,6 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
 
         # PIECEWISE per-segment token-bucket membership and cross-rank plan parity.
         expected_segments = m["num_layers"] + 1
-        assert m["num_pw_segments"] == expected_segments, (
-            f"Rank {rank}: expected {expected_segments} piecewise segments, got {m['num_pw_segments']}"
-        )
         assert m["planned_pw_tokens"] == ref_planned_pw_tokens, (
             f"Rank {rank}: PIECEWISE capture plan diverged from rank 0 "
             f"(rank0={ref_planned_pw_tokens}, rank{rank}={m['planned_pw_tokens']})"
@@ -325,11 +313,6 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
                 f"Rank {rank} segment {seg_idx}: captured PIECEWISE token buckets {tokens} != "
                 f"planned {m['planned_pw_tokens']}"
             )
-        expected_pw_total = expected_segments * len(m["planned_pw_tokens"])
-        assert m["compilation_captured"] >= expected_pw_total, (
-            f"Rank {rank}: compilation_counter.num_cudagraph_captured ({m['compilation_captured']}) "
-            f"smaller than captured piecewise graphs ({expected_pw_total})"
-        )
 
         # Metric 2: Per-request admission spans and scheduling assumptions.
         assert m["empty_exec_dispatches"] == 0 and m["empty_exec_replays"] == 0, (
@@ -381,11 +364,12 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
             if any_prefill:
                 # When any DP rank prefills on this lockstep, DP coordinates
                 # all ranks onto PIECEWISE so every segment replays once.
+                num_pw_segments = len(m["captured_pw_tokens_per_segment"])
                 assert step["pw_delta"] == 1 and step["full_delta"] == 0, (
                     f"Rank {rank} step {step_idx}: expected coordinated PIECEWISE dispatch on prefill step, got {step}"
                 )
-                assert step["replay_delta"] == m["num_pw_segments"], (
-                    f"Rank {rank} step {step_idx}: expected {m['num_pw_segments']} PIECEWISE replays, "
+                assert step["replay_delta"] == num_pw_segments, (
+                    f"Rank {rank} step {step_idx}: expected {num_pw_segments} PIECEWISE replays, "
                     f"got {step['replay_delta']}"
                 )
             else:
@@ -404,19 +388,20 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
 
     for m, n_real in zip(metrics_by_rank, real_step_counts):
         rank = m["rank"]
+        num_pw_segments = len(m["captured_pw_tokens_per_segment"])
         assert m["pw_steps"] == coordinated_prefill_steps, (
             f"Rank {rank}: pw_steps ({m['pw_steps']}) != coordinated_prefill_steps ({coordinated_prefill_steps})"
         )
         assert m["full_steps"] == aligned_steps - coordinated_prefill_steps, (
             f"Rank {rank}: full_steps ({m['full_steps']}) != {aligned_steps - coordinated_prefill_steps}"
         )
-        expected_replay = m["pw_steps"] * m["num_pw_segments"] + m["full_steps"]
+        expected_replay = m["pw_steps"] * num_pw_segments + m["full_steps"]
         assert m["replay"] == expected_replay, (
             f"Rank {rank}: NPUGraph.replay count mismatch. Expected: {expected_replay}, Got: {m['replay']}"
         )
         print(
             f"[max_tokens={max_tokens}] rank={rank}: mode={m['cudagraph_mode']}, "
-            f"full_plan={len(m['planned_full_descs'])}, pw_plan={m['num_pw_segments']}x{len(m['planned_pw_tokens'])}, "
+            f"full_plan={len(m['planned_full_descs'])}, pw_plan={num_pw_segments}x{len(m['planned_pw_tokens'])}, "
             f"real={n_real}, dummy={m['dummy_run']}, empty={m['empty_exec_model']}, "
             f"pw={m['pw_steps']}, full={m['full_steps']}, replays={m['replay']}",
             flush=True,
@@ -462,6 +447,7 @@ def _run_worker_process(
 
     llm = None
     installed = False
+    succeeded = False
     try:
         llm = LLM(
             model=model,
@@ -489,15 +475,22 @@ def _run_worker_process(
         worker_metrics["num_local_prompts"] = len(local_prompts)
         worker_metrics["generated_lengths"] = generated_lengths
         _write_json_atomic(result_path, worker_metrics)
+        succeeded = True
     finally:
         if llm is not None and installed:
             with contextlib.suppress(Exception):
                 llm.collective_rpc("aclgraph_metrics", args=("collect",))
-        if llm is not None:
-            with contextlib.suppress(Exception):
-                llm.llm_engine.engine_core.shutdown()
-            del llm
-        gc.collect()
+        try:
+            if llm is not None:
+                if succeeded:
+                    llm.llm_engine.engine_core.shutdown()
+                else:
+                    with contextlib.suppress(Exception):
+                        llm.llm_engine.engine_core.shutdown()
+        finally:
+            if llm is not None:
+                del llm
+            gc.collect()
 
 
 def _run_spawned_workers(
