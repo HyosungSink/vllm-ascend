@@ -21,6 +21,7 @@ import os
 import tempfile
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -68,6 +69,15 @@ class AclGraphMetricsWorker:
 
     model_runner: Any
     vllm_config: Any
+    _aclgraph_metrics_hook_stack: contextlib.ExitStack | None
+    _aclgraph_metrics_state: dict[str, Any]
+
+    def _restore_hooks(self) -> None:
+        stack = getattr(self, "_aclgraph_metrics_hook_stack", None)
+        if stack is None:
+            return
+        self._aclgraph_metrics_hook_stack = None
+        stack.close()
 
     def aclgraph_metrics(self, action: str) -> dict[str, Any]:
         """Install/collect capture bucket membership and per-forward inference traces."""
@@ -80,6 +90,7 @@ class AclGraphMetricsWorker:
         assert mgr is not None, "Expected ACLGraph manager to be initialized"
 
         if action == "install":
+            self._restore_hooks()
             pw_wrappers = [w for w in _acl_graph_wrappers if w.runtime_mode == CUDAGraphMode.PIECEWISE]
             planned_full_descs = sorted(
                 _normalize_capture_desc(desc) for desc in mgr._capture_descs.get(CUDAGraphMode.FULL, [])
@@ -103,10 +114,15 @@ class AclGraphMetricsWorker:
             orig_execute_model = runner.execute_model
             orig_dummy_run = runner._dummy_run
 
+            sched_cfg = self.vllm_config.scheduler_config
+            async_retire_lag = (
+                int(getattr(sched_cfg, "async_scheduling_depth", 2)) - 1 if sched_cfg.async_scheduling else 0
+            )
             state: dict[str, Any] = {
                 "cudagraph_mode": mgr.cudagraph_mode.name,
                 "num_layers": int(self.vllm_config.model_config.hf_text_config.num_hidden_layers),
                 "dp_sync_interval": int(self.vllm_config.parallel_config.dp_sync_interval),
+                "async_retire_lag": async_retire_lag,
                 "planned_full_descs": planned_full_descs,
                 "captured_full_descs": captured_full_descs,
                 "planned_pw_tokens": planned_pw_tokens,
@@ -119,11 +135,6 @@ class AclGraphMetricsWorker:
                 "empty_exec_dispatches": 0,
                 "empty_exec_replays": 0,
                 "steps": [],
-                "orig_npu_replay": orig_npu_replay,
-                "orig_run_fullgraph": orig_run_fullgraph,
-                "orig_run_pw_graph": orig_run_pw_graph,
-                "orig_execute_model": orig_execute_model,
-                "orig_dummy_run": orig_dummy_run,
             }
 
             def observed_npu_replay(graph_self, *args, **kwargs):
@@ -146,12 +157,10 @@ class AclGraphMetricsWorker:
                     str(req_id): int(tok)
                     for req_id, tok in (getattr(scheduler_output, "num_scheduled_tokens", None) or {}).items()
                 }
-                per_req_tokens = list(req_tokens.values())
                 new_req_ids = [
                     str(getattr(req, "req_id", req))
                     for req in (getattr(scheduler_output, "scheduled_new_reqs", None) or ())
                 ]
-                num_new_reqs = len(new_req_ids)
                 num_preempted = len(getattr(scheduler_output, "preempted_req_ids", None) or ())
 
                 replay_before = state["replay"]
@@ -169,15 +178,12 @@ class AclGraphMetricsWorker:
                     state["empty_exec_dispatches"] += full_delta + pw_delta
                     state["empty_exec_replays"] += replay_delta
                 else:
-                    has_prefill = (not dummy_run) and (num_new_reqs > 0 or any(t > 1 for t in per_req_tokens))
+                    has_prefill = (not dummy_run) and (bool(new_req_ids) or any(t > 1 for t in req_tokens.values()))
                     state["steps"].append(
                         {
                             "dummy": bool(dummy_run),
-                            "total_tokens": total_tokens,
                             "req_tokens": {} if dummy_run else req_tokens,
-                            "per_req_tokens": [] if dummy_run else per_req_tokens,
                             "new_req_ids": [] if dummy_run else new_req_ids,
-                            "num_new_reqs": 0 if dummy_run else num_new_reqs,
                             "num_preempted": num_preempted,
                             "has_prefill": has_prefill,
                             "full_delta": full_delta,
@@ -191,22 +197,19 @@ class AclGraphMetricsWorker:
                 state["dummy_run"] += 1
                 return orig_dummy_run(*args, **kwargs)
 
-            torch.npu.NPUGraph.replay = observed_npu_replay
-            mgr.run_fullgraph = observed_run_fullgraph
-            mgr.run_pw_graph = observed_run_pw_graph
-            runner.execute_model = observed_execute_model
-            runner._dummy_run = observed_dummy_run
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(torch.npu.NPUGraph, "replay", observed_npu_replay))
+                stack.enter_context(patch.object(mgr, "run_fullgraph", observed_run_fullgraph))
+                stack.enter_context(patch.object(mgr, "run_pw_graph", observed_run_pw_graph))
+                stack.enter_context(patch.object(runner, "execute_model", observed_execute_model))
+                stack.enter_context(patch.object(runner, "_dummy_run", observed_dummy_run))
+                self._aclgraph_metrics_hook_stack = stack.pop_all()
             self._aclgraph_metrics_state = state
             return {"installed": True}
 
         if action == "collect":
-            state = self._aclgraph_metrics_state
-            torch.npu.NPUGraph.replay = state["orig_npu_replay"]
-            mgr.run_fullgraph = state["orig_run_fullgraph"]
-            mgr.run_pw_graph = state["orig_run_pw_graph"]
-            runner.execute_model = state["orig_execute_model"]
-            runner._dummy_run = state["orig_dummy_run"]
-            return {k: v for k, v in state.items() if not k.startswith("orig_")}
+            self._restore_hooks()
+            return dict(self._aclgraph_metrics_state)
 
         raise ValueError(f"Unsupported aclgraph_metrics action: {action!r}")
 
@@ -271,6 +274,8 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
     ref = metrics_by_rank[0]
     dp_sync_interval = ref["dp_sync_interval"]
     assert dp_sync_interval > 0, f"Invalid dp_sync_interval: {dp_sync_interval}"
+    async_retire_lag = int(ref.get("async_retire_lag", 0))
+    assert async_retire_lag >= 0, f"Invalid async_retire_lag: {async_retire_lag}"
 
     ref_planned_full = ref["planned_full_descs"]
     ref_planned_pw_tokens = ref["planned_pw_tokens"]
@@ -282,6 +287,7 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
     for m in metrics_by_rank:
         rank = m["rank"]
         assert m["dp_sync_interval"] == dp_sync_interval
+        assert int(m.get("async_retire_lag", 0)) == async_retire_lag
         assert m["cudagraph_mode"] == "FULL_AND_PIECEWISE", (
             f"Rank {rank}: unexpected cudagraph mode {m['cudagraph_mode']}"
         )
@@ -331,7 +337,11 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
     first_starts = [indices[0] for indices in active_indices_by_rank]
     assert min(first_starts) == 0, f"Expected at least one DP rank to start work on step 0, got starts {first_starts}"
     max_active_end = max(indices[-1] + 1 for indices in active_indices_by_rank)
-    aligned_steps = ((max_active_end + dp_sync_interval - 1) // dp_sync_interval) * dp_sync_interval
+    # Under async scheduling, the final forward's output retires async_retire_lag
+    # iterations later, so a last forward landing on a DP sync checkpoint still
+    # reports unfinished until that retirement step.
+    completion_step = max_active_end + async_retire_lag
+    aligned_steps = ((completion_step + dp_sync_interval - 1) // dp_sync_interval) * dp_sync_interval
     real_step_counts = [len(indices) for indices in active_indices_by_rank]
 
     for m, n_real in zip(metrics_by_rank, real_step_counts):
@@ -357,29 +367,12 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
 
         for m, step in zip(metrics_by_rank, step_across_ranks):
             rank = m["rank"]
-            assert step["full_delta"] + step["pw_delta"] == 1, (
-                f"Rank {rank} step {step_idx}: expected exactly 1 graph dispatch, "
-                f"got full={step['full_delta']}, pw={step['pw_delta']} ({step})"
+            expected_step = (0, 1, len(m["captured_pw_tokens_per_segment"])) if any_prefill else (1, 0, 1)
+            got_step = (step["full_delta"], step["pw_delta"], step["replay_delta"])
+            assert got_step == expected_step, (
+                f"Rank {rank} step {step_idx}: expected (full, pw, replay)={expected_step} "
+                f"for any_prefill={any_prefill}, got {got_step} ({step})"
             )
-            if any_prefill:
-                # When any DP rank prefills on this lockstep, DP coordinates
-                # all ranks onto PIECEWISE so every segment replays once.
-                num_pw_segments = len(m["captured_pw_tokens_per_segment"])
-                assert step["pw_delta"] == 1 and step["full_delta"] == 0, (
-                    f"Rank {rank} step {step_idx}: expected coordinated PIECEWISE dispatch on prefill step, got {step}"
-                )
-                assert step["replay_delta"] == num_pw_segments, (
-                    f"Rank {rank} step {step_idx}: expected {num_pw_segments} PIECEWISE replays, "
-                    f"got {step['replay_delta']}"
-                )
-            else:
-                # Uniform decode or dummy padding across all ranks must use FULL.
-                assert step["full_delta"] == 1 and step["pw_delta"] == 0, (
-                    f"Rank {rank} step {step_idx}: expected FULL dispatch on decode/dummy step, got {step}"
-                )
-                assert step["replay_delta"] == 1, (
-                    f"Rank {rank} step {step_idx}: expected 1 FULL replay, got {step['replay_delta']}"
-                )
 
     total_local_prompts = sum(m["num_local_prompts"] for m in metrics_by_rank)
     assert 1 <= coordinated_prefill_steps <= total_local_prompts, (
@@ -437,6 +430,8 @@ def _run_worker_process(
             "VLLM_DP_MASTER_IP": master_ip,
             "VLLM_DP_MASTER_PORT": str(master_port),
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            # Isolate this compiled-PIECEWISE test from developer Breakable opt-in.
+            "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
         }
     )
 
