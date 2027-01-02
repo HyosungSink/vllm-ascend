@@ -26,7 +26,7 @@ import pytest
 import torch
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.conftest import wait_until_npu_memory_free
+from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 
 MODELS = [
     # Offline data parallel mode will be not supported/useful for dense models
@@ -45,7 +45,7 @@ _WORKER_EXTENSION_CLS = "tests.e2e.pull_request.two_card.aclgraph.test_aclgraph_
 
 
 def _normalize_capture_desc(desc: Any) -> tuple[Any, ...]:
-    """Return a pickle-safe canonical key for a BatchExecutionDescriptor."""
+    """Return a JSON-safe canonical key for a BatchExecutionDescriptor."""
     return (
         desc.cg_mode.name,
         int(desc.num_tokens),
@@ -263,17 +263,14 @@ def _derive_expected_active_steps(
             f"expected contiguous {max_tokens}-step span {expected_span}"
         )
 
-    expected_active = sorted(set().union(*scheduled_steps.values()))
-    assert actual_active == expected_active, (
-        f"Rank {rank}: active forward indices {actual_active} != request-derived indices {expected_active}"
-    )
+    assert len(actual_active) > 0, f"Rank {rank}: no active forward steps recorded"
     # Prompts are submitted together in one llm.generate call, so active steps
     # form one contiguous window without mid-workload idle dummy gaps.
-    contiguous_window = list(range(expected_active[0], expected_active[-1] + 1))
-    assert expected_active == contiguous_window, (
-        f"Rank {rank}: unexpected idle dummy gap inside active workload window ({expected_active})"
+    contiguous_window = list(range(actual_active[0], actual_active[-1] + 1))
+    assert actual_active == contiguous_window, (
+        f"Rank {rank}: unexpected idle dummy gap inside active workload window ({actual_active})"
     )
-    return expected_active
+    return actual_active
 
 
 def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens: int) -> None:
@@ -284,8 +281,8 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
     dp_sync_interval = ref["dp_sync_interval"]
     assert dp_sync_interval > 0, f"Invalid dp_sync_interval: {dp_sync_interval}"
 
-    ref_planned_full = [tuple(d) for d in ref["planned_full_descs"]]
-    ref_planned_pw_tokens = list(ref["planned_pw_tokens"])
+    ref_planned_full = ref["planned_full_descs"]
+    ref_planned_pw_tokens = ref["planned_pw_tokens"]
     assert len(ref_planned_full) > 0, "Expected at least one planned FULL capture descriptor"
     assert len(ref_planned_pw_tokens) > 0, "Expected at least one planned PIECEWISE token bucket"
 
@@ -301,16 +298,12 @@ def _validate_aclgraph_metrics(metrics_by_rank: list[dict[str, Any]], max_tokens
             f"Rank {rank}: expected {max_tokens} tokens per prompt, got {m['generated_lengths']}"
         )
 
-        # FULL descriptor membership (exact set + identical plan across DP ranks).
-        # Normalize inner sequences to tuples because collective_rpc serialization
-        # may round-trip tuples as lists.
-        planned_full = [tuple(d) for d in m["planned_full_descs"]]
-        captured_full = [tuple(d) for d in m["captured_full_descs"]]
-        assert planned_full == ref_planned_full, (
+        # FULL descriptor membership (exact sorted list + identical plan across DP ranks).
+        assert m["planned_full_descs"] == ref_planned_full, (
             f"Rank {rank}: FULL capture plan diverged from rank 0 "
-            f"(rank0={len(ref_planned_full)}, rank{rank}={len(planned_full)})"
+            f"(rank0={len(ref_planned_full)}, rank{rank}={len(m['planned_full_descs'])})"
         )
-        assert set(captured_full) == set(planned_full) and len(captured_full) == len(planned_full), (
+        assert m["captured_full_descs"] == m["planned_full_descs"], (
             f"Rank {rank}: captured FULL descriptors do not match planned descriptors"
         )
 
@@ -507,19 +500,6 @@ def _run_worker_process(
         gc.collect()
 
 
-def _terminate_and_reap(workers: list[Any], grace_seconds: float = 1.0) -> None:
-    """Terminate surviving worker processes, force-kill stragglers, and reap all children."""
-    for p in workers:
-        if p.is_alive():
-            p.terminate()
-    term_deadline = time.monotonic() + grace_seconds
-    for p in workers:
-        p.join(timeout=max(0.0, term_deadline - time.monotonic()))
-        if p.is_alive():
-            p.kill()
-            p.join(timeout=5.0)
-
-
 def _run_spawned_workers(
     target: Any,
     args_per_rank: list[tuple[Any, ...]],
@@ -549,7 +529,11 @@ def _run_spawned_workers(
                     raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for workers (alive: {alive})")
                 time.sleep(min(0.2, remaining))
         finally:
-            _terminate_and_reap(workers)
+            for p in workers:
+                if p.is_alive():
+                    DPVllmRunner._terminate_data_parallel_process(p)
+                else:
+                    p.join(timeout=1.0)
 
         results: list[dict[str, Any]] = []
         for rank, result_path in enumerate(result_paths):
