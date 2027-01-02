@@ -22,6 +22,7 @@ import os
 import tempfile
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -145,23 +146,15 @@ class AclGraphModeWorker:
 
     model_runner: Any
     npugraph_memory_bytes: int
-    _aclgraph_mode_hooks: dict[str, Any] | None
+    _aclgraph_mode_hook_stack: contextlib.ExitStack | None
     _aclgraph_mode_state: dict[str, Any]
 
     def _restore_hooks(self) -> None:
-        hooks = getattr(self, "_aclgraph_mode_hooks", None)
-        if not hooks:
+        stack = getattr(self, "_aclgraph_mode_hook_stack", None)
+        if stack is None:
             return
-        self._aclgraph_mode_hooks = None
-        torch.npu.NPUGraph.replay = hooks["orig_replay"]
-        hooks["runner"].execute_model = hooks["orig_execute_model"]
-        mgr = hooks["mgr"]
-        if mgr is not None:
-            mgr.run_fullgraph = hooks["orig_run_fullgraph"]
-            mgr.run_pw_graph = hooks["orig_run_pw_graph"]
-        breakable_runner = hooks["breakable_runner"]
-        if breakable_runner is not None:
-            breakable_runner._replay = hooks["orig_breakable_replay"]
+        self._aclgraph_mode_hook_stack = None
+        stack.close()
 
     def aclgraph_stats(self, action: str) -> dict[str, Any]:
         """Install, switch window, or collect and restore per-step ACLGraph hooks."""
@@ -173,6 +166,7 @@ class AclGraphModeWorker:
         runner = self.model_runner
         mgr = runner.cudagraph_manager
         if action == "install":
+            self._restore_hooks()
             pw_wrappers = [w for w in _acl_graph_wrappers if w.runtime_mode == CUDAGraphMode.PIECEWISE]
             num_pw_graphs = sum(
                 1
@@ -256,43 +250,35 @@ class AclGraphModeWorker:
                     )
                 return result
 
-            torch.npu.NPUGraph.replay = observed_replay
-            runner.execute_model = observed_execute_model
-            if mgr is not None:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(torch.npu.NPUGraph, "replay", observed_replay))
+                stack.enter_context(patch.object(runner, "execute_model", observed_execute_model))
+                if mgr is not None:
 
-                def observed_run_fullgraph(*args, **kwargs):
-                    state["full_dispatches"] += 1
-                    return orig_run_fullgraph(*args, **kwargs)
+                    def observed_run_fullgraph(*args, **kwargs):
+                        state["full_dispatches"] += 1
+                        return orig_run_fullgraph(*args, **kwargs)
 
-                def observed_run_pw_graph(*args, **kwargs):
-                    state["pw_dispatches"] += 1
-                    return orig_run_pw_graph(*args, **kwargs)
+                    def observed_run_pw_graph(*args, **kwargs):
+                        state["pw_dispatches"] += 1
+                        return orig_run_pw_graph(*args, **kwargs)
 
-                mgr.run_fullgraph = observed_run_fullgraph
-                mgr.run_pw_graph = observed_run_pw_graph
+                    stack.enter_context(patch.object(mgr, "run_fullgraph", observed_run_fullgraph))
+                    stack.enter_context(patch.object(mgr, "run_pw_graph", observed_run_pw_graph))
 
-            if breakable_runner is not None:
+                if breakable_runner is not None:
 
-                def observed_breakable_replay(entry, *args, **kwargs):
-                    capture = getattr(entry, "capture", None)
-                    assert capture is not None and capture.num_eager_breaks > 0, (
-                        f"Expected multi-segment breakable capture, got {capture}"
-                    )
-                    state["breakable_replays"] += 1
-                    return orig_breakable_replay(entry, *args, **kwargs)
+                    def observed_breakable_replay(entry, *args, **kwargs):
+                        capture = getattr(entry, "capture", None)
+                        assert capture is not None and capture.num_eager_breaks > 0, (
+                            f"Expected multi-segment breakable capture, got {capture}"
+                        )
+                        state["breakable_replays"] += 1
+                        return orig_breakable_replay(entry, *args, **kwargs)
 
-                breakable_runner._replay = observed_breakable_replay
+                    stack.enter_context(patch.object(breakable_runner, "_replay", observed_breakable_replay))
 
-            self._aclgraph_mode_hooks = {
-                "runner": runner,
-                "mgr": mgr,
-                "breakable_runner": breakable_runner,
-                "orig_replay": orig_replay,
-                "orig_execute_model": orig_execute_model,
-                "orig_run_fullgraph": orig_run_fullgraph,
-                "orig_run_pw_graph": orig_run_pw_graph,
-                "orig_breakable_replay": orig_breakable_replay,
-            }
+                self._aclgraph_mode_hook_stack = stack.pop_all()
             self._aclgraph_mode_state = state
             return {"installed": True}
 
