@@ -46,26 +46,25 @@ _SAMPLING_PARAMS = SamplingParams(
     logprobs=20,
 )
 
-CASE_QWEN_EAGER = {
-    "name": "qwen3_eager",
+_QWEN_BASE: dict[str, Any] = {
     "model": QWEN3,
     "quantization": None,
     "prompts": {"short": PROMPTS_SHORT, "long": PROMPTS_LONG},
-    "enforce_eager": True,
     "tensor_parallel_size": 4,
     "data_parallel_size": 1,
     "enable_expert_parallel": False,
 }
 
+CASE_QWEN_EAGER = {
+    "name": "qwen3_eager",
+    **_QWEN_BASE,
+    "enforce_eager": True,
+}
+
 CASE_QWEN_ACLGRAPH = {
     "name": "qwen3_full",
-    "model": QWEN3,
-    "quantization": None,
-    "prompts": {"short": PROMPTS_SHORT, "long": PROMPTS_LONG},
+    **_QWEN_BASE,
     "compilation_config": {"max_cudagraph_capture_size": 24, "cudagraph_mode": "FULL"},
-    "tensor_parallel_size": 4,
-    "data_parallel_size": 1,
-    "enable_expert_parallel": False,
     "expected_cudagraph_mode": "FULL",
     "expected_breakable": False,
     # TODO: it increases after profile graph memory is disabled, investigate later
@@ -73,12 +72,14 @@ CASE_QWEN_ACLGRAPH = {
     "capture_mem_tolerance": 1.3,
 }
 
-CASE_DS_EAGER = {
-    "name": "ds_eager",
+_DS_BASE: dict[str, Any] = {
     "model": DEEPSEEK_V2_LITE,
     "quantization": "ascend",
     "prompts": {"short": PROMPTS_SHORT, "long": PROMPTS_LONG},
-    "enforce_eager": True,
+    # Match max_cudagraph_capture_size=24 so eager (which clears capture sizes
+    # and derives MC2 capacity from max_num_seqs * decode_query_len) picks the
+    # same A3 EP4 MC2/ALLTOALL route as the graph cases on long prefills.
+    "max_num_seqs": 24,
     "tensor_parallel_size": 2,
     "data_parallel_size": 2,
     "enable_expert_parallel": True,
@@ -88,11 +89,15 @@ CASE_DS_EAGER = {
     "all2all_backend": "flashinfer_all2allv",
 }
 
+CASE_DS_EAGER = {
+    "name": "ds_eager",
+    **_DS_BASE,
+    "enforce_eager": True,
+}
+
 CASE_DS_ACLGRAPH = {
     "name": "ds_full_and_piecewise",
-    "model": DEEPSEEK_V2_LITE,
-    "quantization": "ascend",
-    "prompts": {"short": PROMPTS_SHORT, "long": PROMPTS_LONG},
+    **_DS_BASE,
     "compilation_config": {"max_cudagraph_capture_size": 24, "cudagraph_mode": "FULL_AND_PIECEWISE"},
     # platform.py disables torch.compile when cudagraph_mode=NONE, so the eager
     # baseline cannot run AddRMSNormQuantFusionPass. Disable fuse_norm_quant
@@ -102,10 +107,6 @@ CASE_DS_ACLGRAPH = {
     # execution (AddRMSNormDynamicQuantPatternNoBias) is not covered by this
     # parity check.
     "additional_config": {"ascend_compilation_config": {"fuse_norm_quant": False}},
-    "tensor_parallel_size": 2,
-    "data_parallel_size": 2,
-    "enable_expert_parallel": True,
-    "all2all_backend": "flashinfer_all2allv",
     "expected_cudagraph_mode": "FULL_AND_PIECEWISE",
     "expected_breakable": False,
     "baseline_capture_mem": 0.68,
@@ -114,14 +115,8 @@ CASE_DS_ACLGRAPH = {
 
 CASE_DS_BREAKABLE_ACLGRAPH = {
     "name": "ds_breakable",
-    "model": DEEPSEEK_V2_LITE,
-    "quantization": "ascend",
-    "prompts": {"short": PROMPTS_SHORT, "long": PROMPTS_LONG},
+    **_DS_BASE,
     "compilation_config": {"max_cudagraph_capture_size": 24, "cudagraph_mode": "FULL_AND_PIECEWISE"},
-    "tensor_parallel_size": 2,
-    "data_parallel_size": 2,
-    "enable_expert_parallel": True,
-    "all2all_backend": "flashinfer_all2allv",
     "env_vars": {"VLLM_USE_BREAKABLE_CUDAGRAPH": "1"},
     "expected_cudagraph_mode": "FULL_AND_PIECEWISE",
     "expected_breakable": True,
@@ -223,7 +218,7 @@ class AclGraphModeWorker:
                 sched = args[0] if args else kwargs.get("scheduler_output")
                 dummy_run = bool(kwargs.get("dummy_run", args[2] if len(args) > 2 else False))
                 num_scheduled = getattr(sched, "num_scheduled_tokens", None) or {}
-                per_req = sorted(int(v) for v in num_scheduled.values())
+                per_req = [int(v) for v in num_scheduled.values()]
                 total_tokens = int(getattr(sched, "total_num_scheduled_tokens", sum(per_req)))
                 num_new_reqs = len(getattr(sched, "scheduled_new_reqs", ()) or ())
                 window = state[state["active_window"]]
@@ -251,7 +246,6 @@ class AclGraphModeWorker:
                         {
                             "dummy": dummy_run,
                             "total_tokens": total_tokens,
-                            "per_req_tokens": per_req,
                             "num_new_reqs": num_new_reqs,
                             "has_prefill": (not dummy_run) and ((num_new_reqs > 0) or any(tok > 1 for tok in per_req)),
                             "full_delta": full_delta,
@@ -410,6 +404,12 @@ def _check_decode_token(
 
     comp_lp = comp_topk[comp_id]
     loc = f"prompt {prompt_idx}, token {token_idx} (baseline={base_id}, compiled={comp_id})"
+    # Under unpenalized temperature=0 sampling, both runs must have selected a
+    # maximum-logprob token before a disagreement can be treated as a near tie.
+    base_max_lp = max(base_topk.values())
+    comp_max_lp = max(comp_topk.values())
+    assert base_lp == base_max_lp, f"Non-greedy baseline token at {loc}: chosen={base_lp:.4f} < max={base_max_lp:.4f}"
+    assert comp_lp == comp_max_lp, f"Non-greedy compiled token at {loc}: chosen={comp_lp:.4f} < max={comp_max_lp:.4f}"
     _assert_token_in_topk(
         base_id, base_lp, comp_topk, decode_atol, f"First decode mismatch at {loc} [base in compiled]"
     )
@@ -647,15 +647,10 @@ def check_graph_stats(case: dict[str, Any], worker_stats: list[dict[str, Any]]) 
             f"Used: {mem_bytes / (1024**3):.2f} GiB, Expected: (0, {max_capture_mem_gib:.2f}) GiB"
         )
 
-        prefill_steps_summary = [
-            (idx, step["total_tokens"], step["per_req_tokens"])
-            for idx, step in enumerate(stats["short"]["steps"])
-            if not step["dummy"] and step["has_prefill"]
-        ]
         print(
             f"[{case['name']}] dp={dp_rank} worker={worker_idx}: "
             f"mem={mem_bytes / (1024**3):.3f}GiB, "
-            f"short_prefills={short_prefills[worker_idx]} {prefill_steps_summary}, "
+            f"short_prefills={short_prefills[worker_idx]}, "
             f"short_decode_full={short_decode_fulls[worker_idx]}, long_decode_full={long_decode_fulls[worker_idx]}, "
             f"long_oversized_forwards={long_oversized_forwards}, "
             f"totals(full={stats['full_dispatches']}, pw={stats['pw_dispatches']}, "
@@ -712,6 +707,7 @@ def _run_worker_process(
 
     llm = None
     stats_installed = False
+    succeeded = False
     try:
         local_short_prompts = _slice_prompts(cur_case["prompts"]["short"], rank, world_size)
         local_long_prompts = _slice_prompts(cur_case["prompts"]["long"], rank, world_size)
@@ -726,6 +722,8 @@ def _run_worker_process(
             "trust_remote_code": True,
             "worker_extension_cls": _WORKER_EXTENSION_CLS,
         }
+        if "max_num_seqs" in cur_case:
+            llm_kwargs["max_num_seqs"] = cur_case["max_num_seqs"]
         if cur_case.get("enforce_eager", False):
             llm_kwargs["enforce_eager"] = True
         else:
@@ -752,13 +750,18 @@ def _run_worker_process(
                 "long": _extract_outputs(compiled_outputs_long, local_long_prompts),
             },
         )
+        succeeded = True
     finally:
         if llm is not None and stats_installed:
             with contextlib.suppress(Exception):
                 llm.collective_rpc("aclgraph_stats", args=("collect",))
         try:
             if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
+                if succeeded:
+                    llm.llm_engine.engine_core.shutdown()
+                else:
+                    with contextlib.suppress(Exception):
+                        llm.llm_engine.engine_core.shutdown()
         finally:
             if llm is not None:
                 del llm
